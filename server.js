@@ -1,24 +1,18 @@
 'use strict';
 const fs = require('fs');
 const cap = safeRequireCap();
-const cors = require('cors');
+// const cors = require('cors');
 const readline = require('readline');
 const winston = require('winston');
 const zlib = require('zlib');
-const express = require('express');
-const http = require('http');
 const net = require('net');
 const path = require('path');
-const { Server } = require('socket.io');
-const fsPromises = require('fs').promises;
 const PacketProcessor = require('./algo/packet');
 const Readable = require('stream').Readable;
 const Cap = cap.Cap;
 const decoders = cap.decoders;
 const PROTOCOL = decoders.PROTOCOL;
 const print = console.log;
-const app = express();
-const { exec } = require('child_process');
 const findDefaultNetworkDevice = require('./algo/netInterfaceUtil');
 
 const skillConfig = require('./tables/skill_names_new.json');
@@ -34,7 +28,7 @@ const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
 });
-const devices = cap.deviceList();
+let devices = cap.deviceList();
 
 // 暂停统计状态
 let isPaused = false;
@@ -113,6 +107,10 @@ function getSubProfessionBySkillId(skillId) {
         case 1934:
         case 1935:
             return '格挡';
+        case 1605:
+            return "无相";
+        case 1606:
+            return "赤红";
         default:
             return '';
     }
@@ -444,6 +442,10 @@ class UserData {
      * */
     setName(name) {
         this.name = name;
+
+        if (PacketProcessor.CustomShim.newEntityAttribute) {
+            PacketProcessor.CustomShim.newEntityAttribute(Date.now(), this.uid.toString(), 'name', name);
+        }
     }
 
     /** 设置用户总评分
@@ -513,8 +515,15 @@ class UserDataManager {
         await this.loadUserCache();
     }
 
+    logPlayer(user) {
+        if (user.name != '' && user.profession != '未知' && user.fightPoint != 0) {
+            this.logger.info(`${user.name} [${user.profession}] (${user.fightPoint}) <${user.uid}>`);
+        }
+    }
+
     /** 加载用户缓存 */
     async loadUserCache() {
+        /*
         try {
             await fsPromises.access(this.cacheFilePath);
             const data = await fsPromises.readFile(this.cacheFilePath, 'utf8');
@@ -526,16 +535,19 @@ class UserDataManager {
                 this.logger.error('Failed to load user cache:', error);
             }
         }
+        */
     }
 
     /** 保存用户缓存 */
     async saveUserCache() {
+        /*
         try {
             const cacheData = Object.fromEntries(this.userCache);
             await fsPromises.writeFile(this.cacheFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
         } catch (error) {
             this.logger.error('Failed to save user cache:', error);
         }
+        */
     }
 
     /** 节流保存用户缓存 - 减少频繁的磁盘写入 */
@@ -664,6 +676,7 @@ class UserDataManager {
      * @param {string} log - 日志内容
      * */
     async addLog(log) {
+        /*
         if (isPaused) return;
 
         const logDir = path.join('./logs', String(this.startTime));
@@ -692,6 +705,7 @@ class UserDataManager {
             this.logger.error('Failed to save log:', error);
         }
         this.logLock.release();
+        */
     }
 
     /** 设置用户职业
@@ -702,7 +716,7 @@ class UserDataManager {
         const user = this.getUser(uid);
         if (user.profession !== profession) {
             user.setProfession(profession);
-            this.logger.info(`Found profession ${profession} for uid ${uid}`);
+            // this.logger.info(`Found profession ${profession} for uid ${uid}`);
 
             // 更新缓存
             const uidStr = String(uid);
@@ -711,6 +725,8 @@ class UserDataManager {
             }
             this.userCache.get(uidStr).profession = profession;
             this.saveUserCacheThrottled();
+
+            this.logPlayer(user);
         }
     }
 
@@ -722,7 +738,7 @@ class UserDataManager {
         const user = this.getUser(uid);
         if (user.name !== name) {
             user.setName(name);
-            this.logger.info(`Found player name ${name} for uid ${uid}`);
+            // this.logger.info(`Found player name ${name} for uid ${uid}`);
 
             // 更新缓存
             const uidStr = String(uid);
@@ -731,6 +747,8 @@ class UserDataManager {
             }
             this.userCache.get(uidStr).name = name;
             this.saveUserCacheThrottled();
+
+            this.logPlayer(user);
         }
     }
 
@@ -742,7 +760,7 @@ class UserDataManager {
         const user = this.getUser(uid);
         if (user.fightPoint != fightPoint) {
             user.setFightPoint(fightPoint);
-            this.logger.info(`Found fight point ${fightPoint} for uid ${uid}`);
+            // this.logger.info(`Found fight point ${fightPoint} for uid ${uid}`);
 
             // 更新缓存
             const uidStr = String(uid);
@@ -751,6 +769,8 @@ class UserDataManager {
             }
             this.userCache.get(uidStr).fightPoint = fightPoint;
             this.saveUserCacheThrottled();
+
+            this.logPlayer(user);
         }
     }
 
@@ -878,6 +898,7 @@ class UserDataManager {
      * @param {number} startTime - 数据开始时间
      */
     async saveAllUserData(usersToSave = null, startTime = null) {
+        /*
         try {
             const endTime = Date.now();
             const users = usersToSave || this.users;
@@ -945,6 +966,7 @@ class UserDataManager {
             this.logger.error('Failed to save all user data:', error);
             throw error;
         }
+        */
     }
 
     checkTimeoutClear() {
@@ -961,34 +983,48 @@ class UserDataManager {
     }
 }
 
-async function main() {
-    print('Welcome to use Damage Counter for Star Resonance!');
-    print(`Version: V${VERSION}`);
-    print('GitHub: https://github.com/dmlgzs/StarResonanceDamageCounter');
-    for (let i = 0; i < devices.length; i++) {
-        print(String(i).padStart(2, ' ') + '.' + (devices[i].description || devices[i].name));
-    }
+async function mainActual(args=[]) {
 
     // 从命令行参数获取设备号和日志级别
-    const args = process.argv.slice(2);
+    // const args = process.argv.slice(2);
     let num = args[0];
     let log_level = args[1];
 
+    if (num === undefined) num = 'auto';
+    if (log_level === undefined) log_level = 'info';
+
+    const printInterfaces = () => {
+      print('interfaces:');
+      for (let i = 0; i < devices.length; i++) {
+        print(String(i).padStart(2, ' ') + ' - ' + (devices[i].description || devices[i].name));
+      }
+    }
+
+    printInterfaces();
     if (num === 'auto') {
-        print('Auto detecting default network interface...');
-        const device_num = await findDefaultNetworkDevice(devices);
-        if (device_num) {
-            num = device_num;
-            print(`Using network interface: ${num} - ${devices[num].description}`);
-        } else {
-            print('Default network interface not found!');
-            num = undefined;
+        num = undefined;
+        while (num == undefined) {
+            print('Auto detecting default network interface...');
+            const device_num = await findDefaultNetworkDevice(devices);
+            if (!isNaN(device_num)) {
+                num = device_num;
+                print(`Using network interface: ${num}`);
+                if (!devices[num]) {
+                  console.log(`Unexpected deviceList`);
+                  devices = cap.deviceList();
+                }
+                // const intfName = devices[num].description || devices[num].name || 'unknown interface name';
+                // print(`Using network interface: ${num} - ${intfName}`);
+            } else {
+                print('Default network interface not found!');
+                num = undefined;
+            }
         }
     }
 
     // 参数验证函数
     function isValidLogLevel(level) {
-        return ['info', 'debug'].includes(level);
+        return ['error', 'info', 'debug'].includes(level);
     }
 
     // 如果命令行没传或者不合法，使用交互
@@ -997,7 +1033,7 @@ async function main() {
         if (!num) {
             print('Auto detecting default network interface...');
             const device_num = await findDefaultNetworkDevice(devices);
-            if (device_num) {
+            if (device_num != undefined) {
                 num = device_num;
                 print(`Using network interface: ${num} - ${devices[num].description}`);
             } else {
@@ -1034,6 +1070,7 @@ async function main() {
     // 异步初始化用户数据管理器
     await userDataManager.initialize();
 
+    /*
     // 进程退出时保存用户缓存
     process.on('SIGINT', async () => {
         await userDataManager.forceUserCacheSave();
@@ -1356,6 +1393,13 @@ async function main() {
             }
         });
     });
+    */
+
+    const clearDataOnServerChange = () => {
+      if (PacketProcessor.CustomShim.serverChangeHook) {
+          PacketProcessor.CustomShim.serverChangeHook();
+      }
+    };
 
     logger.info('Welcome!');
     logger.info('Attempting to find the game server, please wait!');
@@ -1449,10 +1493,11 @@ async function main() {
     const filter = 'ip and tcp';
     const bufSize = 10 * 1024 * 1024;
     const buffer = Buffer.alloc(65535);
+    console.log(`opening device ${devices[num].description || device}`);
     const linkType = c.open(device, filter, bufSize, buffer);
     const supportedLinkType = ['ETHERNET', 'NULL', 'LINKTYPE_LINUX_SLL'];
     if (!supportedLinkType.includes(linkType)) {
-        logger.error('The device seems to be WRONG! Please check the device! Device type: ' + linkType);
+        console.error('The device seems to be WRONG! Please check the device! Device type: ' + linkType);
     }
     c.setMinBytes && c.setMinBytes(0);
     c.on('packet', async function (nbytes, trunc) {
@@ -1491,6 +1536,10 @@ async function main() {
         if (ethPacket.info.type !== PROTOCOL.ETHERNET.IPV4) return;
 
         const ipPacket = decoders.IPV4(frameBuffer, ethPacket.offset);
+
+        // CustomShim packetFilter
+        if (PacketProcessor.CustomShim.packetFilter && !await PacketProcessor.CustomShim.packetFilter(ipPacket)) return;
+
         const srcaddr = ipPacket.info.srcaddr;
         const dstaddr = ipPacket.info.dstaddr;
 
@@ -1503,8 +1552,12 @@ async function main() {
         //logger.debug(' from port: ' + tcpPacket.info.srcport + ' to port: ' + tcpPacket.info.dstport);
         const srcport = tcpPacket.info.srcport;
         const dstport = tcpPacket.info.dstport;
-        const src_server = srcaddr + ':' + srcport + ' -> ' + dstaddr + ':' + dstport;
-        const src_server_re = dstaddr + ':' + dstport + ' -> ' + srcaddr + ':' + srcport;
+
+        // some vpn will use multiple connections, so ignore ports when determining if server is changed
+        const src_server = srcaddr + ' -> ' + dstaddr;
+        const src_server_re = dstaddr + ' -> ' + srcaddr;
+        // const src_server = srcaddr + ':' + srcport + ' -> ' + dstaddr + ':' + dstport;
+        // const src_server_re = dstaddr + ':' + dstport + ' -> ' + srcaddr + ':' + srcport;
 
         await tcp_lock.acquire();
         if (current_server !== src_server && current_server !== src_server_re) {
@@ -1667,4 +1720,20 @@ if (!zlib.zstdDecompressSync) {
     warnAndExit('zstdDecompressSync is not available! Please update your Node.js!');
 }
 
-main();
+
+async function main() {
+  let log_level = 'error';
+  if (process.argv.includes('-log')) {
+    log_level = 'info';
+  }
+  mainActual(['auto', log_level]);
+}
+
+module.exports = (shim) => {
+  PacketProcessor.CustomShim = shim;
+  main();
+};
+
+if (require.main === module) {
+  main();
+}

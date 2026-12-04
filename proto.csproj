@@ -1,0 +1,28 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0-windows</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Platforms>x64</Platforms>
+    <OutDir>bin</OutDir>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.JavaScript.NodeApi" Version="0.9.21" />
+    <PackageReference Include="Microsoft.JavaScript.NodeApi.Generator" Version="0.9.21" />
+    <PackageReference Include="Google.Protobuf" Version="3.33.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.72.0">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+
+    <!-- hack, for whatever reason it doesn't include the lib for Google.Protobuf, so i'm manually copying it here -->
+
+    <Protobuf Include="proto\proto\**\*.proto" GrpcServices="Both" ProtoRoot="proto\proto">
+      <AdditionalImportDirs>proto\proto\bokura;proto\proto\chat\pb;proto\proto\table_config;proto\proto\zproto</AdditionalImportDirs>
+    </Protobuf>
+  </ItemGroup>
+
+</Project>

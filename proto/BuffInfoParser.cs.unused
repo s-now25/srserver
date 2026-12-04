@@ -1,0 +1,316 @@
+using System.Text.Json;
+using Newtonsoft.Json.Linq;
+
+namespace BuffInfoParser
+{
+
+public class Result
+{
+	public string? PatternName { get; set; }
+	public int? BuffUuid { get; set; }
+	public int? BaseId { get; set; }
+	public long? CreateTime { get; set; }
+	public long? TriggerTime { get; set; }
+	public long? FireUuid { get; set; }
+	public int? Layer { get; set; }
+	public int? Duration { get; set; }
+}
+
+public class PatternElement
+{
+	public string name;
+	public byte typeByte;
+	public PatternElement(string n, byte t)
+	{
+		name = n;
+		typeByte = t;
+	}
+}
+
+public static class BuffInfoParser
+{
+	public static PatternElement[][] Patterns = {
+		new PatternElement[] {
+			new PatternElement("A1", 0x12),
+			// BuffInfo
+			new PatternElement("BuffUuid", 0x08),
+			new PatternElement("BaseId", 0x10),
+			new PatternElement("Level", 0x18),
+			new PatternElement("TableUuid", 0x28),
+			new PatternElement("CreateTime", 0x30),
+			new PatternElement("FireUuid", 0x38),
+			new PatternElement("Layer", 0x40),
+			new PatternElement("Count", 0x50),
+			new PatternElement("Duration", 0x58),
+		},
+		new PatternElement[] {
+			new PatternElement("C1", 0x12),
+
+			// BuffEffect
+			new PatternElement("BuffEventType", 0x08),
+			new PatternElement("BuffUuid", 0x10),
+			new PatternElement("HostUuid", 0x18),
+			new PatternElement("TriggerTime", 0x20),
+			new PatternElement("LogicEffect_Arr", 0x2a),
+
+			// BuffEffectLogicInfo
+			new PatternElement("EffectType", 0x08),
+			new PatternElement("RawData_Arr", 0x12),
+
+			// BuffChange
+			new PatternElement("Layer", 0x08),
+			new PatternElement("Duration", 0x10),
+		},
+		new PatternElement[] {
+			new PatternElement("C2", 0x12),
+
+			// BuffEffect
+			new PatternElement("BuffEventType", 0x08),
+			new PatternElement("BuffUuid", 0x10),
+			new PatternElement("HostUuid", 0x18),
+
+			new PatternElement("TriggerTime", 0x85), // ??? didn't match proto
+			new PatternElement("unk2", 0x20),        // ??? didn't match proto
+			// new PatternElement("unk3",  0x85),
+			// new PatternElement("TriggerTime",  0x20),
+			new PatternElement("LogicEffect_Arr", 0x2a),
+
+			// BuffEffectLogicInfo
+			new PatternElement("EffectType", 0x08),
+			new PatternElement("RawData_Arr", 0x12),
+
+			// BuffChange
+			new PatternElement("Layer", 0x08),
+			new PatternElement("Duration", 0x10),
+		},
+	};
+
+	public static uint read_uint32(byte[] buf, int pos)
+	{
+		uint value;
+		uint m = 127;
+
+		value = (buf[pos] & m);
+		if (buf[pos++] < 128)
+			return value;
+		value = (uint)(value | (buf[pos] & m) << 7);
+		if (buf[pos++] < 128)
+			return value;
+		value = (uint)(value | (buf[pos] & m) << 14);
+		if (buf[pos++] < 128)
+			return value;
+		value = (uint)(value | (buf[pos] & m) << 21);
+		if (buf[pos++] < 128)
+			return value;
+		value = (uint)(value | (buf[pos] & m) << 28);
+
+		return value;
+	}
+
+	public static ulong? read_uint64(byte[] buf, int pos)
+	{
+		ulong low = 0;
+		ulong high = 0;
+		int i = 0;
+		int m = 127;
+		int len = buf.Length;
+		if (len - pos > 4)
+		{ // fast route (lo)
+			for (; i < 4; ++i)
+			{
+				// 1st..4th
+				low = (low | (ulong)(buf[pos] & m) << i * 7);
+				if (buf[pos++] < 128)
+					return (high << 32 | low);
+			}
+			// 5th
+			low = (low | (ulong)(buf[pos] & m) << 28);
+			high = (high | (ulong)(buf[pos] & m) >> 4);
+			if (buf[pos++] < 128)
+				return (high << 32 | low);
+			i = 0;
+		}
+		else
+		{
+			for (; i < 3; ++i)
+			{
+				if (pos >= len)
+					return null;
+				// 1st..3th
+				low = (low | (ulong)(buf[pos] & m) << i * 7);
+				if (buf[pos++] < 128)
+					return (high << 32 | low);
+			}
+			// 4th
+			low = (low | (ulong)(buf[pos++] & m) << i * 7);
+			return (high << 32 | low);
+		}
+		if (len - pos > 4)
+		{ // fast route (hi)
+			for (; i < 5; ++i)
+			{
+				// 6th..10th
+				high = (high | (ulong)(buf[pos] & m) << i * 7 + 3);
+				if (buf[pos++] < 128)
+					return (high << 32 | low);
+			}
+		}
+		else
+		{
+			for (; i < 5; ++i)
+			{
+				if (pos >= len)
+					return null;
+				// 6th..10th
+				high = (high | (ulong)(buf[pos] & m) << i * 7 + 3);
+				if (buf[pos++] < 128)
+					return (high << 32 | low);
+			}
+		}
+		return null;
+	}
+
+	public static byte maskTypeByte(byte b)
+	{
+		byte m = 0xf8;
+		return (byte)(b & m);
+	}
+
+	public static Result? ParseSingle(byte[] buffer, PatternElement[] pat,
+	                                  ref Dictionary<string, BuffCacheEntry> BuffCache)
+	{
+		var res = new Result();
+		int pos = 0;
+		for (int patIndex = 0; patIndex < pat.Length; patIndex++)
+		{
+			var p = pat[patIndex];
+			if (buffer.Length - pos <= 0)
+				return null;
+
+			var b = buffer[pos++];
+			if (maskTypeByte(b) != maskTypeByte(p.typeByte))
+			{
+				// System.Console.WriteLine("b != typeByte; patIndex: buf[{0:X2}] {1:X2} != pat[{2:X}] {3:X2}",
+				// pos-1, b, patIndex, p.typeByte);
+				return null;
+			}
+
+			if (buffer.Length - pos <= 0)
+				return null;
+
+			int bytesToRead = 0;
+			while (buffer.Length - pos - bytesToRead > 0 && (buffer[pos + bytesToRead] & 0x80) != 0)
+				bytesToRead++;
+			bytesToRead++;
+
+			res.PatternName = pat[0].name;
+			long val = bytesToRead > 5 ? (long)read_uint64(buffer, pos) : read_uint32(buffer, pos);
+			pos += bytesToRead;
+			if (val == null)
+				continue;
+
+			if (p.name == "BuffUuid")
+				res.BuffUuid = (int)val;
+			if (p.name == "BaseId")
+				res.BaseId = (int)val;
+			if (p.name == "CreateTime")
+				res.CreateTime = val;
+			if (p.name == "TriggerTime")
+				res.TriggerTime = val;
+			if (p.name == "FireUuid" || p.name == "HostUuid")
+				res.FireUuid = val;
+			if (p.name == "Layer")
+				res.Layer = (int)val;
+			if (p.name == "Duration")
+				res.Duration = (int)val;
+		}
+
+		if (res.BaseId != null && res.Duration > 0)
+		{
+			BuffCache[res.BuffUuid.ToString()] =
+				new BuffCacheEntry((int)res.BaseId, (long)res.FireUuid, (long)res.CreateTime, (int)res.Duration);
+		}
+
+		if (res.BuffUuid != null && BuffCache.ContainsKey(res.BuffUuid.ToString()))
+		{
+			if (res.TriggerTime != null && res.Duration > 0)
+			{
+				BuffCache[res.BuffUuid.ToString()].UpdateEntry((long)res.TriggerTime, (int)res.Duration);
+			}
+
+			res.BaseId = BuffCache[res.BuffUuid.ToString()].BaseId;
+			res.CreateTime = BuffCache[res.BuffUuid.ToString()].CreateTime;
+		}
+
+		if (res.BaseId != null && res.PatternName == "C2")
+		{
+			System.Console.WriteLine("matched C2: {0}", JsonSerializer.Serialize(res));
+		}
+		return res;
+	}
+
+	public static List<Result> Parse(byte[] buffer, ref Dictionary<string, BuffCacheEntry> BuffCache)
+	{
+		// start pattern 0x12 ?? 0x08
+		var startPos = new List<int>();
+		for (int initIndex = 0; initIndex < buffer.Length - 5; initIndex++)
+		{
+			int i = initIndex;
+			bool bValid = true;
+			// all pattern starts with 12 ???? 08 ???? 10
+			bValid &= (buffer[i++]) == (Patterns[0][0].typeByte);
+
+			while (i < buffer.Length && (buffer[i] & 0x80) != 0)
+				i++;
+			i++;
+			if (i >= buffer.Length)
+				continue;
+
+			bValid &= (buffer[i++]) == (Patterns[0][1].typeByte);
+
+			while (i < buffer.Length && (buffer[i] & 0x80) != 0)
+				i++;
+			i++;
+			if (i >= buffer.Length)
+				continue;
+
+			bValid &= (buffer[i++]) == (Patterns[0][2].typeByte);
+
+			if (bValid)
+				startPos.Add(initIndex);
+		}
+
+		var allResults = new List<Result>();
+		foreach (var sp in startPos)
+		{
+			Result? res = null;
+
+			var bufToParse = buffer[sp..];
+			// System.Console.WriteLine("sp: {0}", sp);
+			// System.Console.WriteLine("{0}", HexDump.Utils.HexDump(bufToParse));
+
+			foreach (var pat in Patterns)
+			{
+				res = ParseSingle(bufToParse, pat, ref BuffCache);
+				if (res != null && res.BaseId != null)
+				{
+					allResults.Add(res);
+					break;
+				}
+
+				/*
+				try {
+				}
+				catch (Exception ex)
+				{
+				    System.Console.WriteLine("ex: {0}", ex.ToString());
+				}
+				*/
+				// break;
+			}
+		}
+		return allResults;
+	}
+}
+
+}

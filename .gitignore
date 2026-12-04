@@ -8,3 +8,5 @@ SyncContainerData.dat
 SyncContainerData.json
 dist/
 logs/
+bin
+obj

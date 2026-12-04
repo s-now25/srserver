@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package zproto;
+
+message BuffChange {
+  int32 Layer = 1;
+  int64 Duration = 2;
+  int64 CreateTime = 3;
+}
+

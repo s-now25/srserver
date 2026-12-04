@@ -1,9 +1,17 @@
 'use strict';
 const zlib = require('zlib');
+
 const pb = require('./blueprotobuf');
 const Long = require('long');
 const pbjs = require('protobufjs/minimal');
-const fs = require('fs');
+
+function fixAsarPath(p) {
+  if (p.includes('app.asar') && !p.includes('app.asar.unpacked')) {
+    return p.replace('app.asar', 'app.asar.unpacked');
+  }
+  return p;
+}
+const Proto = require(fixAsarPath(`${__dirname}/../bin/proto`)).Proto;
 
 const monsterNames = require('../tables/monster_names.json');
 
@@ -11,6 +19,7 @@ class BinaryReader {
     constructor(buffer, offset = 0) {
         this.buffer = buffer;
         this.offset = offset;
+        this.length = this.buffer.length;
     }
 
     readUInt64() {
@@ -99,6 +108,8 @@ const NotifyMethod = {
     SyncToMeDeltaInfo: 0x0000002e,
 };
 
+const AttrType = require('./attrType');
+/*
 const AttrType = {
     AttrName: 0x01,
     AttrId: 0x0a,
@@ -110,11 +121,14 @@ const AttrType = {
     AttrLucky: 0x2b7a,
     AttrHp: 0x2c2e,
     AttrMaxHp: 0x2c38,
+    SeasonLevel: 0x2756,
+    SeasonStrength:  0x2CB0,
     AttrElementFlag: 0x646d6c,
     AttrReductionLevel: 0x64696d,
     AttrReduntionId: 0x6f6c65,
     AttrEnergyFlag: 0x543cd3c6,
 };
+*/
 
 const ProfessionType = {
     雷影剑士: 1,
@@ -237,9 +251,11 @@ const isUuidMonster = (uuid) => {
 };
 
 const doesStreamHaveIdentifier = (reader) => {
+    if (reader.offset + 8 > reader.length) return false;
     let identifier = reader.readUInt32LE();
     reader.readInt32();
     if (identifier !== 0xfffffffe) return false;
+    if (reader.offset + 8 > reader.length) return false;
     identifier = reader.readInt32();
     reader.readInt32();
     //if (identifier !== 0xfffffffd) return false;
@@ -257,9 +273,12 @@ const streamReadString = (reader) => {
 let currentUserUuid = Long.ZERO;
 
 class PacketProcessor {
+    static CustomShim = undefined;
+
     constructor({ logger, userDataManager }) {
         this.logger = logger;
         this.userDataManager = userDataManager;
+        this.buffWhitelist = undefined;
     }
 
     _decompressPayload(buffer) {
@@ -270,10 +289,49 @@ class PacketProcessor {
         return zlib.zstdDecompressSync(buffer);
     }
 
+    _processBuffInfos(aoiSyncDelta, targetUuid) {
+      if (!aoiSyncDelta) return;
+      const now = Date.now();
+
+      const process = (b, logicEffectType, type) => {
+        const extraData = {
+          'patternName' : b.PatternName,
+          'type' : type,
+          'buffUuid' : b.BuffUuid,
+          'logicEffectType' : logicEffectType,
+          'count' : b.Count,
+          'level' : b.Level,
+          'localTimestamp' : now,
+          'createTime' : b.CreateTime,
+          'changeCreateTime' : b.ChangeCreateTime,
+          'fireUuid' : Long.fromNumber(b.FireUuid).shiftRight(16),
+        };
+
+        if (PacketProcessor.CustomShim.newBuffEvent) {
+          PacketProcessor.CustomShim.newBuffEvent(now, b.TargetId, b.BaseId, b.Layer, b.CreateTime, b.Duration, extraData);
+        }
+      };
+
+      if (aoiSyncDelta.BuffEffect && aoiSyncDelta.BuffEffect.BuffEffects.length) {
+        for (const be of aoiSyncDelta.BuffEffect.BuffEffects) {
+          if (be.BuffEffectAddBuffs && be.BuffEffectAddBuffs.length) {
+            for (const b of be.BuffEffectAddBuffs) {
+              process(b, 'BuffEffectAddBuffs', be.Type);
+            }
+          }
+          if (be.BuffEffectBuffChanges && be.BuffEffectBuffChanges.length) {
+            for (const b of be.BuffEffectBuffChanges) {
+              process(b, 'BuffEffectBuffChanges', be.Type);
+            }
+          }
+        }
+      }
+    }
+
     _processAoiSyncDelta(aoiSyncDelta) {
         if (!aoiSyncDelta) return;
 
-        let targetUuid = aoiSyncDelta.Uuid;
+        let targetUuid = Long.fromNumber(aoiSyncDelta.Uuid);
         if (!targetUuid) return;
         const tgtUuid = targetUuid.toString();
         const isTargetPlayer = isUuidPlayer(targetUuid);
@@ -289,14 +347,10 @@ class PacketProcessor {
             }
         }
 
-        const BuffEffectSync = aoiSyncDelta.BuffEffect;
-        if (isTargetMonster && BuffEffectSync && BuffEffectSync.BuffEffects) {
-            const BuffEffects = BuffEffectSync.BuffEffects;
-            for (const BuffEffect of BuffEffects) {
-            }
-        }
+        this._processBuffInfos(aoiSyncDelta, targetUuid);
 
         const skillEffect = aoiSyncDelta.SkillEffects;
+
         if (!skillEffect) return;
 
         if (!skillEffect.Damages) return;
@@ -305,15 +359,16 @@ class PacketProcessor {
             if (!skillId) continue;
 
             let attackerUuid = syncDamageInfo.TopSummonerId || syncDamageInfo.AttackerUuid;
-            const atkUuid = attackerUuid.toString();
             if (!attackerUuid) continue;
+            attackerUuid = Long.fromNumber(attackerUuid);
+            const atkUuid = attackerUuid.toString();
             const isAttackerPlayer = isUuidPlayer(attackerUuid);
             attackerUuid = attackerUuid.shiftRight(16);
 
-            const value = syncDamageInfo.Value;
-            const luckyValue = syncDamageInfo.LuckyValue;
-            const damage = value ?? luckyValue ?? Long.ZERO;
-            if (damage.isZero()) continue;
+            const value = Number(syncDamageInfo.Value);
+            const luckyValue = Number(syncDamageInfo.LuckyValue);
+            const damage = value ? value : luckyValue;
+            if (damage == 0) continue;
 
             // syncDamageInfo.IsCrit doesn't seem to be set by server, use typeFlag instead
             // const isCrit = syncDamageInfo.IsCrit !== null ? syncDamageInfo.IsCrit : false;
@@ -330,23 +385,15 @@ class PacketProcessor {
             const damageElement = getDamageElement(syncDamageInfo.Property);
             const damageSource = syncDamageInfo.DamageSource ?? 0;
 
+            let customShimDamage = 0;
+            let customShimHeal = 0;
             if (isTargetPlayer) {
                 //玩家目标
                 if (isHeal) {
-                    //玩家被治疗
-                    this.userDataManager.addHealing(
-                        isAttackerPlayer ? attackerUuid.toNumber() : 0,
-                        skillId,
-                        damageElement,
-                        damage.toNumber(),
-                        isCrit,
-                        isLucky,
-                        isCauseLucky,
-                        targetUuid.toNumber(),
-                    );
+                    customShimHeal = damage;
                 } else {
                     //玩家受到伤害
-                    this.userDataManager.addTakenDamage(targetUuid.toNumber(), damage.toNumber(), isDead);
+                    customShimDamage = damage;
                 }
                 if (isDead) {
                     this.userDataManager.setAttrKV(targetUuid.toNumber(), 'hp', 0);
@@ -358,18 +405,7 @@ class PacketProcessor {
                 } else {
                     //非玩家受到伤害
                     if (isAttackerPlayer) {
-                        //只记录玩家造成的伤害
-                        this.userDataManager.addDamage(
-                            attackerUuid.toNumber(),
-                            skillId,
-                            damageElement,
-                            damage.toNumber(),
-                            isCrit,
-                            isLucky,
-                            isCauseLucky,
-                            hpLessenValue.toNumber(),
-                            targetUuid.toNumber(),
-                        );
+                        customShimDamage = damage;
                     }
                 }
                 if (isDead) {
@@ -389,6 +425,7 @@ class PacketProcessor {
             if (isAttackerPlayer) {
                 const attacker = this.userDataManager.getUser(attackerUuid.toNumber());
                 if (attacker.name) {
+                    const professionName = attacker.subProfession != '' ? attacker.subProfession : attacker.profession;
                     infoStr += attacker.name;
                 }
                 infoStr += `#${attackerUuid.toString()}(player)`;
@@ -425,31 +462,49 @@ class PacketProcessor {
                 `EXT: ${extra.join('|')}`,
             ];
             const dmgLog = dmgLogArr.join(' ');
-            this.logger.info(dmgLog);
+            // this.logger.info(dmgLog);
             this.userDataManager.addLog(dmgLog);
+
+
+            if (customShimDamage > 0 || customShimHeal > 0) {
+                const attacker = this.userDataManager.getUser(attackerUuid.toNumber());
+                const professionName = attacker.subProfession != '' ? attacker.subProfession : attacker.profession;
+                const characterInfo = {
+                    'actorName'   : `${attacker.name}`,
+                    'classId'     : `${professionName}`,
+                    'gearScore'   : attacker.fightPoint,
+                    'seasonLevel' : attacker.attr.season_level,
+                    'seasonStrength' : attacker.attr.season_strength,
+                };
+                if (PacketProcessor.CustomShim.newDamageEvent) {
+                    PacketProcessor.CustomShim.newDamageEvent(Date.now(), attackerUuid.toString(), characterInfo, targetName, isAttackerPlayer, customShimDamage, customShimHeal, skillId, isCrit, isLucky);
+                }
+            }
+            if (isTargetPlayer && isDead) {
+                if (PacketProcessor.CustomShim.deadEvent) {
+                    PacketProcessor.CustomShim.deadEvent(Date.now(), targetUuid.toString());
+                }
+            }
         }
     }
 
-    _processSyncNearDeltaInfo(payloadBuffer) {
-        const syncNearDeltaInfo = pb.SyncNearDeltaInfo.decode(payloadBuffer);
-        // this.logger.debug(JSON.stringify(syncNearDeltaInfo, null, 2));
-
+    _processSyncNearDeltaInfo(syncNearDeltaInfo) {
         if (!syncNearDeltaInfo.DeltaInfos) return;
         for (const aoiSyncDelta of syncNearDeltaInfo.DeltaInfos) {
             this._processAoiSyncDelta(aoiSyncDelta);
         }
     }
 
-    _processSyncToMeDeltaInfo(payloadBuffer) {
-        const syncToMeDeltaInfo = pb.SyncToMeDeltaInfo.decode(payloadBuffer);
-        // this.logger.debug(JSON.stringify(syncToMeDeltaInfo, null, 2));
-
+    _processSyncToMeDeltaInfo(syncToMeDeltaInfo) {
         const aoiSyncToMeDelta = syncToMeDeltaInfo.DeltaInfo;
 
-        const uuid = aoiSyncToMeDelta.Uuid;
+        const uuid = Long.fromNumber(aoiSyncToMeDelta.Uuid);
         if (uuid && !currentUserUuid.eq(uuid)) {
             currentUserUuid = uuid;
             this.logger.info('Got player UUID! UUID: ' + currentUserUuid + ' UID: ' + currentUserUuid.shiftRight(16));
+            if (PacketProcessor.CustomShim.currentUserUuidHook) {
+                PacketProcessor.CustomShim.currentUserUuidHook(currentUserUuid);
+            }
         }
 
         const aoiSyncDelta = aoiSyncToMeDelta.BaseDelta;
@@ -458,47 +513,35 @@ class PacketProcessor {
         this._processAoiSyncDelta(aoiSyncDelta);
     }
 
-    _processSyncContainerData(payloadBuffer) {
-        // for some reason protobufjs doesn't work here, we use google-protobuf instead
-        try {
-            const syncContainerData = pb.SyncContainerData.decode(payloadBuffer);
-            // this.logger.debug(JSON.stringify(syncContainerData, null, 2));
-            // fs.writeFileSync('SyncContainerData.json', JSON.stringify(syncContainerData, null, 2));
+    _processSyncContainerData(syncContainerData) {
+        if (!syncContainerData.VData) return;
+        const vData = syncContainerData.VData;
 
-            if (!syncContainerData.VData) return;
-            const vData = syncContainerData.VData;
+        if (!vData.CharId) return;
+        const playerUid = Number(vData.CharId);
 
-            if (!vData.CharId) return;
-            const playerUid = vData.CharId.toNumber();
+        if (vData.RoleLevel && vData.RoleLevel.Level) this.userDataManager.setAttrKV(playerUid, 'level', vData.RoleLevel.Level);
 
-            if (vData.RoleLevel && vData.RoleLevel.Level) this.userDataManager.setAttrKV(playerUid, 'level', vData.RoleLevel.Level);
+        if (vData.Attr && vData.Attr.CurHp) this.userDataManager.setAttrKV(playerUid, 'hp', Number(vData.Attr.CurHp));
 
-            if (vData.Attr && vData.Attr.CurHp) this.userDataManager.setAttrKV(playerUid, 'hp', vData.Attr.CurHp.toNumber());
+        if (vData.Attr && vData.Attr.MaxHp) this.userDataManager.setAttrKV(playerUid, 'max_hp', Number(vData.Attr.MaxHp));
 
-            if (vData.Attr && vData.Attr.MaxHp) this.userDataManager.setAttrKV(playerUid, 'max_hp', vData.Attr.MaxHp.toNumber());
+        if (!vData.CharBase) return;
+        const charBase = vData.CharBase;
 
-            if (!vData.CharBase) return;
-            const charBase = vData.CharBase;
+        if (charBase.Name) this.userDataManager.setName(playerUid, charBase.Name);
 
-            if (charBase.Name) this.userDataManager.setName(playerUid, charBase.Name);
+        if (charBase.FightPoint) this.userDataManager.setFightPoint(playerUid, charBase.FightPoint);
 
-            if (charBase.FightPoint) this.userDataManager.setFightPoint(playerUid, charBase.FightPoint);
-
-            if (!vData.ProfessionList) return;
-            const professionList = vData.ProfessionList;
-            if (professionList.CurProfessionId)
-                this.userDataManager.setProfession(playerUid, getProfessionNameFromId(professionList.CurProfessionId));
-        } catch (err) {
-            fs.writeFileSync('./SyncContainerData.dat', payloadBuffer);
-            this.logger.warn(`Failed to decode SyncContainerData for player ${currentUserUuid.shiftRight(16)}. Please report to developer`);
-            throw err;
-        }
+        if (!vData.ProfessionList) return;
+        const professionList = vData.ProfessionList;
+        if (professionList.CurProfessionId)
+            this.userDataManager.setProfession(playerUid, getProfessionNameFromId(professionList.CurProfessionId));
     }
 
-    _processSyncContainerDirtyData(payloadBuffer) {
+    _processSyncContainerDirtyData(syncContainerDirtyData) {
         if (currentUserUuid.isZero()) return;
 
-        const syncContainerDirtyData = pb.SyncContainerDirtyData.decode(payloadBuffer);
         if (!syncContainerDirtyData.VData || !syncContainerDirtyData.VData.Buffer) return;
         this.logger.debug(syncContainerDirtyData.VData.Buffer.toString('hex'));
         const messageReader = new BinaryReader(Buffer.from(syncContainerDirtyData.VData.Buffer));
@@ -575,8 +618,104 @@ class PacketProcessor {
 
     _processPlayerAttrs(playerUid, attrs) {
         for (const attr of attrs) {
-            if (!attr.Id || !attr.RawData) continue;
+            if (!attr.Id || !attr.HasRawData) continue;
             const reader = pbjs.Reader.create(attr.RawData);
+
+          if (currentUserUuid && currentUserUuid.shiftRight(16).toNumber() == playerUid) {
+            const reader2 = pbjs.Reader.create(attr.RawData);
+            let val = 0;
+            let attrName = undefined;
+            switch (attr.Id) {
+                case AttrType.AttrCrit:
+                    val = reader2.int32();
+                    attrName = 'Crit';
+                    break;
+                case AttrType.AttrLuckyStrikeProb:
+                    val = reader2.int32();
+                    attrName = 'Luck';
+                    break;
+                case AttrType.AttrHastePct:
+                    val = reader2.int32();
+                    attrName = 'Haste';
+                    break;
+                case AttrType.AttrMasteryPct:
+                    val = reader2.int32();
+                    attrName = 'Mastery';
+                    break;
+                case AttrType.AttrVersatilityPct:
+                    val = reader2.int32();
+                    attrName = 'Versatility';
+                    break;
+                case AttrType.AttrAttack:
+                    val = reader2.int32();
+                    attrName = 'Attack';
+                    break;
+                case AttrType.AttrMAttack:
+                    val = reader2.int32();
+                    attrName = 'MAttack';
+                    break;
+                case AttrType.AttrAttackSpeedPCT:
+                    val = reader2.int32();
+                    attrName = 'AttackSpeed';
+                    break;
+                case AttrType.AttrCastSpeedPCT:
+                    val = reader2.int32();
+                    attrName = 'CastSpeed';
+                    break;
+                case AttrType.AttrCritDamage:
+                    val = reader2.int32();
+                    attrName = 'CritDamage';
+                    break;
+                case AttrType.AttrLuckDamInc:
+                    val = reader2.int32();
+                    attrName = 'LuckDamage';
+                    break;
+                case AttrType.AttrStrength:
+                    val = reader2.int32();
+                    attrName = 'Str';
+                    break;
+                case AttrType.AttrIntelligence:
+                    val = reader2.int32();
+                    attrName = 'Int';
+                    break;
+                case AttrType.AttrDexterity:
+                    val = reader2.int32();
+                    attrName = 'Dex';
+                    break;
+                case AttrType.AttrElementAtk:
+                    val = reader2.int32();
+                    attrName = 'ElementAttack';
+                    break;
+                case AttrType.AttrBlockPct:
+                    val = reader2.int32();
+                    attrName = 'Block';
+                    break;
+
+                case AttrType.AttrPos:
+                    val = JSON.parse(Proto.vec3([...attr.RawData]));
+                    attrName = 'selfPos';
+                    break;
+
+                // for debugging
+                case AttrType.AttrDir:
+                case AttrType.AttrTargetDir:
+                case AttrType.AttrMoveType:
+                case AttrType.AttrTargetPos:
+                case AttrType.AttrSummonerPos:
+                    // don't do anything for these attrs
+                    break;
+
+                default:
+                    // console.log(`[${Date.now()}] unk attrId: ${attr.Id}`);
+                    // val = reader2.int32();
+                    // console.log(`${val}`);
+                    break;
+            }
+
+            if (attrName && PacketProcessor.CustomShim.newEntityAttribute) {
+                PacketProcessor.CustomShim.newEntityAttribute(Date.now(), playerUid.toString(), attrName, val);
+            }
+          }
 
             switch (attr.Id) {
                 case AttrType.AttrName:
@@ -616,6 +755,14 @@ class PacketProcessor {
                     const playerMaxHp = reader.int32();
                     this.userDataManager.setAttrKV(playerUid, 'max_hp', playerMaxHp);
                     break;
+                case AttrType.SeasonLevel:
+                    const seasonLevel = reader.int32();
+                    this.userDataManager.setAttrKV(playerUid, 'season_level', seasonLevel);
+                    break;
+                case AttrType.SeasonStrength:
+                    const seasonStrength = reader.int32();
+                    this.userDataManager.setAttrKV(playerUid, 'season_strength', seasonStrength);
+                    break;
                 case AttrType.AttrElementFlag:
                     const playerElementFlag = reader.int32();
                     this.userDataManager.setAttrKV(playerUid, 'element_flag', playerElementFlag);
@@ -637,7 +784,7 @@ class PacketProcessor {
 
     _processEnemyAttrs(enemyUuid, enemyUid, attrs) {
         for (const attr of attrs) {
-            if (!attr.Id || !attr.RawData) continue;
+            if (!attr.Id || !attr.HasRawData) continue;
             const reader = pbjs.Reader.create(attr.RawData);
             this.logger.debug(`Found attrId ${attr.Id} for ${enemyUuid} E${enemyUid} ${attr.RawData.toString('base64')}`);
             switch (attr.Id) {
@@ -662,6 +809,12 @@ class PacketProcessor {
                     const enemyMaxHp = reader.int32();
                     this.userDataManager.enemyCache.maxHp.set(enemyUuid, enemyMaxHp);
                     break;
+                case AttrType.AttrPos:
+                    const v = JSON.parse(Proto.vec3([...attr.RawData]));
+                    if (PacketProcessor.CustomShim.newEntityAttribute) {
+                        PacketProcessor.CustomShim.newEntityAttribute(Date.now(), enemyUid, 'Pos', v);
+                    }
+                    break;
                 default:
                     // this.logger.debug(`Found unknown attrId ${attr.Id} for E${enemyUid} ${attr.RawData.toString('base64')}`);
                     break;
@@ -669,12 +822,10 @@ class PacketProcessor {
         }
     }
 
-    _processSyncNearEntities(payloadBuffer) {
-        const syncNearEntities = pb.SyncNearEntities.decode(payloadBuffer);
-        // this.logger.debug(JSON.stringify(syncNearEntities, null, 2));
+    _processSyncNearEntities(syncNearEntities) {
         if (syncNearEntities.Disappear) {
             for (const entity of syncNearEntities.Disappear) {
-                const entityUuid = entity.Uuid;
+                const entityUuid = Long.fromNumber(entity.Uuid);
                 if (entityUuid && isUuidMonster(entityUuid)) {
                     const entityUid = entityUuid.shiftRight(16).toNumber();
                     if (entity.Type == pb.EDisappearType.EDisappearDead) {
@@ -685,7 +836,7 @@ class PacketProcessor {
         }
         if (!syncNearEntities.Appear) return;
         for (const entity of syncNearEntities.Appear) {
-            const entityUuid = entity.Uuid;
+            const entityUuid = Long.fromNumber(entity.Uuid);
             if (!entityUuid) continue;
             const entityUid = entityUuid.shiftRight(16).toNumber();
             const attrCollection = entity.Attrs;
@@ -721,21 +872,31 @@ class PacketProcessor {
             msgPayload = this._decompressPayload(msgPayload);
         }
 
+        let obj = undefined;
         switch (methodId) {
             case NotifyMethod.SyncNearEntities:
-                this._processSyncNearEntities(msgPayload);
+                obj = JSON.parse(Proto.syncNearEntities([...msgPayload]));
+                this._processSyncNearEntities(obj);
                 break;
             case NotifyMethod.SyncContainerData:
-                this._processSyncContainerData(msgPayload);
+                obj = JSON.parse(Proto.syncContainerData([...msgPayload]));
+                this._processSyncContainerData(obj);
                 break;
             case NotifyMethod.SyncContainerDirtyData:
-                this._processSyncContainerDirtyData(msgPayload);
+                obj = JSON.parse(Proto.syncContainerDirtyData([...msgPayload]));
+                this._processSyncContainerDirtyData(obj);
                 break;
             case NotifyMethod.SyncToMeDeltaInfo:
-                this._processSyncToMeDeltaInfo(msgPayload);
+                obj = JSON.parse(Proto.syncToMeDeltaInfo([...msgPayload]));
+                this._processSyncToMeDeltaInfo(obj);
                 break;
             case NotifyMethod.SyncNearDeltaInfo:
-                this._processSyncNearDeltaInfo(msgPayload);
+                obj = JSON.parse(Proto.syncNearDeltaInfo([...msgPayload]));
+                this._processSyncNearDeltaInfo(obj);
+                break;
+            case NotifyMethod.SyncServerTime:
+                obj = JSON.parse(Proto.syncServerTime([...msgPayload]));
+                this._processSyncServerTime(obj);
                 break;
             default:
                 this.logger.debug(`Skipping NotifyMsg with methodId ${methodId}`);
@@ -744,11 +905,24 @@ class PacketProcessor {
         return;
     }
 
+    _processSyncServerTime(syncServerTime) {
+        if (syncServerTime.ClientMilliseconds && syncServerTime.ServerMilliseconds) {
+            PacketProcessor.CustomShim.timeSyncEvent(syncServerTime);
+        }
+    }
+
     _processReturnMsg(reader, isZstdCompressed) {
         this.logger.debug(`Unimplemented processing return`);
     }
 
     processPacket(packets) {
+        if (this.buffWhitelist == undefined && PacketProcessor.CustomShim.getBuffWhitelist) {
+            this.buffWhitelist = PacketProcessor.CustomShim.getBuffWhitelist();
+            if (this.buffWhitelist != undefined) {
+                Proto.setBuffWhitelist(this.buffWhitelist);
+            }
+        }
+
         try {
             const packetsReader = new BinaryReader(packets);
 
@@ -791,7 +965,8 @@ class PacketProcessor {
                 }
             } while (packetsReader.remaining() > 0);
         } catch (e) {
-            this.logger.error(`Fail while parsing data for player ${currentUserUuid.shiftRight(16)}.\nErr: ${e}`);
+            // this.logger.error(`Fail while parsing data for player ${currentUserUuid.shiftRight(16)}.\nErr: ${e}`);
+            console.error(`Fail while parsing data for player ${currentUserUuid.shiftRight(16)}.\n`, e);
         }
     }
 }

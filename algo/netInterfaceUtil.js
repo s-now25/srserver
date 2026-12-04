@@ -69,7 +69,7 @@ async function findByRoute(devices) {
     }
 }
 
-async function findDefaultNetworkDevice(devices) {
+async function findDefaultNetworkDeviceInternal(devices) {
     try {
         // Get physical adapters
         const physical = Object.entries(devices).filter(([, device]) => {
@@ -92,23 +92,47 @@ async function findDefaultNetworkDevice(devices) {
 
         // Select adapter with most traffic
         const best = results.filter((r) => r.packets > 0).sort((a, b) => b.packets - a.packets)[0];
+        let selectedName = '';
 
         if (best) {
-            console.log(`Using adapter with most traffic: ${best.index} - ${devices[best.index].description} (${best.packets} packets)`);
+            selectedName = devices[best.index].description || devices[best.index].name || '';
+            console.log(`Using adapter with most traffic: ${best.index} - ${selectedName} (${best.packets} packets)`);
             return best.index;
         }
 
         // Fallback to route table
         const routeIndex = await findByRoute(devices);
         if (routeIndex !== undefined && devices[routeIndex] && isVirtual(devices[routeIndex].description || '')) {
+            selectedName = devices[routeIndex].description || devices[routeIndex].name || '';
             console.log('Route table selected virtual adapter, using first physical adapter instead');
             return parseInt(physical[0][0]);
         }
 
         return routeIndex;
     } catch (error) {
+        console.error('findDefaultNetworkDevice error:', error);
         return undefined;
     }
+}
+
+function fallbackFirstPhysicalDevice(devices) {
+  const physical = Object.entries(devices).filter(([, device]) => {
+    const name = device.description || device.name || '';
+    return !isVirtual(name) && device.addresses && device.addresses.length > 0;
+  });
+
+  if (physical.length > 0) {
+    return physical[0][0];
+  }
+}
+
+async function findDefaultNetworkDevice(devices) {
+  let num = await findDefaultNetworkDeviceInternal(devices);
+  if (isNaN(num)) {
+    num = fallbackFirstPhysicalDevice(devices);
+    console.log(`fallback to first physical intf: ${num}`);
+  }
+  return num;
 }
 
 module.exports = findDefaultNetworkDevice;

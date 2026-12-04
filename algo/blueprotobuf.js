@@ -993,6 +993,17 @@
             if (!(r instanceof $Reader))
                 r = $Reader.create(r);
             var c = l === undefined ? r.len : r.pos + l, m = new $root.AoiSyncDelta();
+
+            // for debugging
+            /*
+            const restorePos= r.pos;
+            try {
+                require('../debugging/debugBuffInfos')(r, l, e, $root);
+            } catch {
+            }
+            r.pos = restorePos;
+            */
+
             while (r.pos < c) {
                 var t = r.uint32();
                 if (t === e)
